@@ -4,9 +4,10 @@ import argparse
 import sys
 import os
 import fcntl
+import traceback
 from helper_config import KgConfig
 from helper_file import FileHelper
-from helper_kitty import KittyManager
+from helper_kitty import KittyManager, WINDOW_CLASS
 from helper_systray import KittySystray
 from helper_wmctrl import WmCtrlHelper
 
@@ -36,8 +37,6 @@ def is_already_running():
 
 def main(cmd_args: argparse.Namespace):
 
-    print(cmd_args)
-
     if cmd_args.version:
         print(f"kitty-guake version: {FileHelper.get_version_from_pyproject()}")
         sys.exit(0)
@@ -56,7 +55,7 @@ def main(cmd_args: argparse.Namespace):
         print("Error: Could not detect monitors. Is X11 running and wmctrl installed?")
 
     if is_already_running():
-        win_id = wmctrl.get_window_id("kitty-wrapped.kitty-wrapped")
+        win_id = wmctrl.get_window_id(WINDOW_CLASS)
         if win_id:
             print(f"kitty-guake already running (win: {win_id}). Focusing...")
             wmctrl.maximize_window(win_id)
@@ -69,8 +68,8 @@ def main(cmd_args: argparse.Namespace):
     except KeyboardInterrupt:
         print("\nExiting...")
         sys.exit(0)
-    except Exception as e:
-        print(f"Unexpected error: {e}")
+    except Exception:
+        traceback.print_exc()
         sys.exit(1)
 
 def parse_args() -> argparse.Namespace:

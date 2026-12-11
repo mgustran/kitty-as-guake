@@ -40,6 +40,7 @@ A small wrapper around **[Kitty terminal](https://sw.kovidgoyal.net/kitty/)** fo
 ### Build
 - Clone the repo
 - (optional but recommended) Create a python3 virtualenv and activate it
+- Install build dependencies (Debian 13): `sudo apt install libgirepository-2.0-dev libcairo2-dev pkg-config python3-dev`
 - Run `pip install -r requirements.txt`
 - Run `bash compile_wrapper.sh` to build the main binary
 - Run `bash compile_cli.sh` to build the cli binary
@@ -52,6 +53,14 @@ A small wrapper around **[Kitty terminal](https://sw.kovidgoyal.net/kitty/)** fo
   - You can now modify `~/.config/kitty-guake/kitty-guake.conf` to set your hotkeys
   - If you need, you can change the default kitty config file in `~/.config/kitty-guake/kitty.conf`
   - **DONT** modify the `generated.conf` file, as will be overrided on every start
+- Options in `kitty-guake.conf`:
+  - `[general]` `initial_monitor`, `height_percent` (default 40), `width_percent` (default 100). The size is relative to the usable area of the monitor (XFCE panels excluded).
+  - `[hotkeys]` `hotkey_visibility_toggle` is the only global hotkey (grabbed at X11 level). Resize / move hotkeys are generated as kitty maps (`hotkey_automap = true`), so they only act while kitty-guake is focused and other apps still receive those keys.
+  - If the toggle hotkey is already used by another app, bind `kgcli --toggle` in *xfce4-keyboard-settings* instead.
+- The window is shown on every workspace (sticky) and hidden from taskbar / pager.
+- Runtime files (kitty socket and control fifo) live in `$XDG_RUNTIME_DIR/kitty-guake/`.
+
+> Upgrading from 0.1.x: remove the line `listen_on unix:/tmp/mykitty` from your `~/.config/kitty-guake/kitty.conf`, and add `height_percent` / `width_percent` to `kitty-guake.conf` if you want them (defaults are used otherwise).
 
 #### Remote control
 - kgcli comes in two "flavours": **pyinstaller binary** and **bash script**: `./kgcli` or `./kgcli.sh` 
@@ -59,7 +68,9 @@ A small wrapper around **[Kitty terminal](https://sw.kovidgoyal.net/kitty/)** fo
 - Run `kgcli` to control the kitty-guake wrapper remotely. (this is useful to integrate wrapper into the system)
   - example: `./kgcli --show --cmd "launch --type=tab ~"` will open a new tab in ~ inside the running kitty instance
   - `--show` will show the window if minimized 
-  - `--cmd <command>` will run the command on the kitty instance
+  - `--toggle`, `--hide`, `--move-left`, `--move-right` act on the running wrapper
+  - `--cmd <command>` will run the command on the kitty instance (split on spaces, no quoting)
+  - `-- <args...>` passes the arguments verbatim, use it when they contain quotes or spaces: `./kgcli --show -- launch --type=tab --title "my tab"`
   - **NOTE**: the command is a kitten command, not bash or anything else. Kitten reference: https://sw.kovidgoyal.net/kitty/remote-control/#remote-control-via-a-socket
 
 ### Why?
