@@ -1,383 +1,323 @@
-# FROM: https://github.com/cdelledonne/dotfiles/blob/master/kitty/tab_bar.py
+# Custom kitty tab bar for kitty-as-guake.
+# Adapted from @cdelledonne's tab_bar.py (MIT):
+#   https://github.com/cdelledonne/dotfiles/blob/master/kitty/tab_bar.py
+#
+# Layout (tab_bar_align left):
+#
+#   [ tab 1 ][ tab 2 ] │ [ tab 3 ]                     [ branch ][ user ][ host ]
+#   '------ tabs, left aligned -----'                 '-- status, right aligned --'
+#
+# kitty calls draw_tab() once per tab, left to right. When drawing the last tab we also
+# draw the status segments on the right side of the bar.
 
 import getpass
 import math
 import socket
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from kittens.ssh.utils import get_connection_data
-
-from kitty.boss import Boss
 from kitty.fast_data_types import Color, Screen, get_boss, get_options
 from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb, draw_title
 from kitty.utils import color_as_int
 from kitty.window import Window
 
-# Path to SSH config file (should be standard), needed to lookup host names and retrieve
-# corresponding user names
-SSH_CONFIG_FILE = "~/.ssh/config"
+# ------------------------------------------------------------------------------------
+# Settings
+# ------------------------------------------------------------------------------------
 
-# Whether to add padding to title of tabs
-PADDED_TABS = False
+SSH_CONFIG_FILE = Path("~/.ssh/config").expanduser()  # used to find the user of an ssh host
 
-# Whether to draw a separator between tabs
-DRAW_SOFT_SEP = True
+PADDED_TABS = False        # add a space at both sides of the tab title
+DRAW_SOFT_SEP = True       # draw "│" between two inactive tabs
+STATUS_FILLED = True       # draw status segments inside filled shapes
+SHOW_STATUS = True         # draw git branch / user / host on the right
 
-# Whether to draw right-hand side status information inside of filled shapes
-RHS_STATUS_FILLED = True
+MAX_BRANCH_LEN = 21
+CACHE_TTL = 2.0            # seconds; avoid spawning git / reading ssh config on every redraw
+GIT_TIMEOUT = 0.5          # seconds; never block the tab bar for long
 
-# Separators and status icons
-LEFT_SEP = ""
-RIGHT_SEP = ""
-SOFT_SEP = "│"
+# Symbols (Nerd Font). Written as escapes: private-use glyphs are invisible in most editors
+LEFT_SEP = "\ue0b6"    # rounded powerline left
+RIGHT_SEP = "\ue0b4"   # rounded powerline right
+SOFT_SEP = "\u2502"    # │
 PADDING = " "
-BRANCH_ICON = "󰘬"
-ELLIPSIS = "…"
-USER_ICON = ""
-HOST_ICON = "󱡶"
-PAGER_ICON = "󰦪"
+ELLIPSIS = "\u2026"    # …
+BRANCH_ICON = "\U000f062c"
+USER_ICON = "\uf007"
+HOST_ICON = "\U000f1876"
+PAGER_ICON = "\U000f09aa"
 
-# Colors
+# Fixed colors (the rest come from kitty.conf: active_tab_*, inactive_tab_*, tab_bar_background)
 SOFT_SEP_COLOR = Color(89, 89, 89)
 FILLED_ICON_BG_COLOR = Color(89, 89, 89)
 ACCENTED_BG_COLOR = Color(30, 104, 199)
 ACCENTED_ICON_BG_COLOR = Color(53, 132, 228)
 
-MAX_BRANCH_LEN = 21
-
-# MODIFICATION: cache git info to avoid spawning git on every redraw (resize lag)
-GIT_CACHE_TTL = 2.0
-_git_cache: Dict[str, tuple] = {}
-
-MIN_TAB_LEN = (
-    len(LEFT_SEP)
-    + len(RIGHT_SEP)
-    + len(PADDING) * 2 * PADDED_TABS  # separators
-    + 1  # padding
-    + 1
-    + 1
-    + 1
-    + 1  # tab symbol, space, index number, space  # one title character
-)
+# Smallest tab that can be drawn: separators + "<icon> <index> <1 char>"
+MIN_TAB_LEN = len(LEFT_SEP) + len(RIGHT_SEP) + 2 * len(PADDING) * PADDED_TABS + 5
 
 
-class Button:
-    def __init__(self, first_cell: int, last_cell: int, action: Callable):
-        self.first_cell = first_cell
-        self.last_cell = last_cell
-        self.action = action
+# ------------------------------------------------------------------------------------
+# Colors and segments
+# ------------------------------------------------------------------------------------
 
-    def do_action(self) -> None:
-        self.action()
-
-
-buttons: List[Button] = []
+@dataclass
+class Style:
+    fg: int
+    bg: int
+    icon_bg: int
 
 
-def _draw_element(
-    title: DrawData | str,
-    screen: Screen,
-    tab: TabBarData,
-    before: int,
-    max_tab_length: int,
-    index: int,
-    colors: Dict[str, int],
-    filled: bool = False,
-    padded: bool = False,
-    accented: bool = False,
-    icon: Optional[str] = None,
-    soft_sep: Optional[str] = None,
-) -> int:
-    # When max_tab_length < MIN_TAB_LEN, we just draw an ellipsis, without separators or
-    # anything else, so that it's clear that one either needs a larger max_tab_length,
-    # or another tab bar design
+@dataclass
+class Palette:
+    bar_bg: int        # tab bar background (outside segments)
+    soft_sep_fg: int
+    normal: Style      # inactive tab
+    filled: Style      # active tab / status segment
+    accented: Style    # highlighted status segment (ssh, pager)
+
+    @staticmethod
+    def from_draw_data(dd: DrawData) -> "Palette":
+        def rgb(c: Color) -> int:
+            return as_rgb(color_as_int(c))
+
+        bar_bg = rgb(dd.default_bg)
+        return Palette(
+            bar_bg=bar_bg,
+            soft_sep_fg=rgb(SOFT_SEP_COLOR),
+            normal=Style(fg=rgb(dd.inactive_fg), bg=bar_bg, icon_bg=bar_bg),
+            filled=Style(fg=rgb(dd.active_fg), bg=rgb(dd.active_bg), icon_bg=rgb(FILLED_ICON_BG_COLOR)),
+            accented=Style(fg=rgb(dd.active_fg), bg=rgb(ACCENTED_BG_COLOR), icon_bg=rgb(ACCENTED_ICON_BG_COLOR)),
+        )
+
+
+@dataclass
+class Segment:
+    """A right-side status element: [icon  text]"""
+    icon: str
+    text: str = ""
+    accented: bool = False
+
+    def width(self) -> int:
+        w = len(LEFT_SEP) + len(self.icon) + len(RIGHT_SEP)
+        if self.text:
+            w += len(PADDING) + len(self.text)
+            if STATUS_FILLED:
+                w += len(PADDING)
+        return w
+
+
+def _draw(screen: Screen, text: str, fg: int, bg: int) -> None:
+    screen.cursor.fg = fg
+    screen.cursor.bg = bg
+    screen.draw(text)
+
+
+# ------------------------------------------------------------------------------------
+# Tabs
+# ------------------------------------------------------------------------------------
+
+def _draw_tab_shape(draw_data: DrawData, screen: Screen, tab: TabBarData, before: int,
+                    max_tab_length: int, index: int, pal: Palette, soft_sep: str) -> int:
+    """Draw one tab: <LEFT_SEP>[pad]<title>[pad]<RIGHT_SEP>[soft_sep]. Returns its end x."""
     if max_tab_length < MIN_TAB_LEN:
-        screen.draw("…".center(max_tab_length))
+        # Not enough room for a proper tab: make it obvious instead of drawing garbage
+        screen.draw(ELLIPSIS.center(max_tab_length))
         return screen.cursor.x
 
-    if accented:
-        text_fg = colors["accented_fg"]
-        text_bg = colors["accented_bg"]
-        icon_bg = colors["accented_icon_bg"]
-    elif filled:
-        text_fg = colors["filled_fg"]
-        text_bg = colors["filled_bg"]
-        icon_bg = colors["filled_icon_bg"] if icon else colors["filled_bg"]
-    else:
-        text_fg = colors["fg"]
-        text_bg = colors["bg"]
-        icon_bg = colors["bg"]
+    style = pal.filled if tab.is_active else pal.normal
+    pad = PADDING if PADDED_TABS else ""
 
-    components = list()
+    _draw(screen, LEFT_SEP, style.bg, pal.bar_bg)
+    _draw(screen, pad, style.fg, style.bg)
 
-    # Left separator
-    components.append((LEFT_SEP, icon_bg, colors["bg"]))
-    # Padding between left separator and rest of tab
-    if padded:
-        components.append((PADDING, text_fg, text_bg))
-    # Icon, with padding on the right if there's a tab title, and more padding before
-    # title if the tab is filled and there's a tab title
-    if icon:
-        icon_padding = PADDING if title != "" else ""
-        components.append((f"{icon}{icon_padding}", text_fg, icon_bg))
-        if filled and title != "":
-            components.append((PADDING, text_fg, text_bg))
-    # Title
-    components.append((title, text_fg, text_bg))
-    # Padding between tab content and right separator
-    if padded:
-        components.append((PADDING, text_fg, text_bg))
-    # Right separator, which is drawn using the same colors as the left separator in
-    # case there isn't a tab title
-    right_sep_fg = text_bg if title != "" else icon_bg
-    components.append((RIGHT_SEP, right_sep_fg, colors["bg"]))
-    # Inter-tab soft separator
-    if soft_sep:
-        components.append((soft_sep, colors["soft_sep_fg"], colors["bg"]))
+    # Title (tab_title_template / active_tab_title_template), truncated with an ellipsis
+    screen.cursor.fg, screen.cursor.bg = style.fg, style.bg
+    draw_title(draw_data, screen, tab, index)
+    limit = before + max_tab_length - len(RIGHT_SEP) - len(pad) - len(soft_sep)
+    overflow_x = screen.cursor.x
+    if overflow_x > limit:
+        screen.cursor.x = limit - 1
+        screen.draw(ELLIPSIS)
 
-    for c in components:
-        screen.cursor.fg = c[1]
-        screen.cursor.bg = c[2]
-        if isinstance(c[0], str):
-            screen.draw(c[0])
-        else:
-            draw_title(c[0], screen, tab, index)
-            max_cursor_x = before + max_tab_length - len(LEFT_SEP) - len(PADDING)
-            if screen.cursor.x > max_cursor_x:
-                screen.cursor.x = max_cursor_x - 1
-                screen.draw("…")
+    _draw(screen, pad, style.fg, style.bg)
+    _draw(screen, RIGHT_SEP, style.bg, pal.bar_bg)
+    end = screen.cursor.x
+    _draw(screen, soft_sep, pal.soft_sep_fg, pal.bar_bg)
 
-    # Element ends before soft separator
-    end = screen.cursor.x - (len(soft_sep) if soft_sep else 0)
+    # Erase the part of a truncated title that is still drawn after the tab
+    after = screen.cursor.x
+    if overflow_x > after:
+        _draw(screen, " " * (overflow_x - after), pal.normal.fg, pal.bar_bg)
+        screen.cursor.x = after
     return end
 
 
-def _calc_elements_len(elements: List[Dict[str, Any]]) -> int:
-    elements_len = 0
-    for element in elements:
-        title, icon = element["title"], element["icon"]
-        # Icon
-        elements_len += len(icon)
-        # Icon padding, if element has a title
-        elements_len += len(PADDING) if title != "" else 0
-        # Title
-        elements_len += len(title)
-        # Separators
-        elements_len += 2
-        if RHS_STATUS_FILLED:
-            # Title padding, if element has a title
-            elements_len += len(PADDING) if title != "" else 0
-    # Inter-tab soft separators
-    elements_len += len(elements) - 1
-    return elements_len
+def _soft_sep_after(tab: TabBarData, extra_data: ExtraData) -> str:
+    if not DRAW_SOFT_SEP or not extra_data.next_tab:
+        return ""
+    both_inactive = not tab.is_active and not extra_data.next_tab.is_active
+    return SOFT_SEP if both_inactive else PADDING
 
 
-def _is_running_pager(active_window: Window) -> bool:
+# ------------------------------------------------------------------------------------
+# Right-side status
+# ------------------------------------------------------------------------------------
+
+_cache: Dict[Tuple[str, str], Tuple[float, object]] = {}
+
+
+def _cached(kind: str, key: str, compute):
+    now = time.monotonic()
+    hit = _cache.get((kind, key))
+    if hit and now - hit[0] < CACHE_TTL:
+        return hit[1]
+    value = compute()
+    _cache[(kind, key)] = (now, value)
+    return value
+
+
+def _ssh_cmdline(window: Window) -> List[str]:
+    # child_is_remote: plain "ssh" running in the window (not the ssh kitten)
+    if window.child_is_remote:
+        procs = sorted(window.child.foreground_processes, key=lambda p: p["pid"])
+        for p in procs:
+            if p["cmdline"] and p["cmdline"][0] == "ssh":
+                return p["cmdline"]
+        return []
+    return window.ssh_kitten_cmdline() or []
+
+
+def _ssh_user_for_host(host: str) -> str:
+    def lookup() -> str:
+        try:
+            from paramiko import SSHConfig  # optional dependency
+            return SSHConfig.from_path(str(SSH_CONFIG_FILE)).lookup(host).get("user") or ""
+        except Exception:
+            return ""
+    return _cached("ssh-user", host, lookup) or getpass.getuser()
+
+
+def _user_and_host(window: Window) -> Tuple[str, str, bool]:
+    """(user, host, is_ssh). Falls back to the local user/host."""
+    local = (getpass.getuser(), socket.gethostname(), False)
+    cmdline = _ssh_cmdline(window)
+    if not cmdline:
+        return local
+
+    # get_connection_data() does not understand "-tt"
+    conn = get_connection_data([a for a in cmdline if a != "-tt"])
+    if not conn:
+        return local[0], local[1], True
+
+    parts = conn.hostname.split("@")
+    if len(parts) == 2:
+        return parts[0], parts[1], True
+    return _ssh_user_for_host(parts[0]), parts[0], True
+
+
+def _git_branch(cwd: str) -> Optional[str]:
+    """Current branch (shortened), "DETACHED", or None if not a git repo."""
+    def compute() -> Optional[str]:
+        try:
+            proc = subprocess.run(["git", "branch", "--show-current"], cwd=cwd,
+                                  capture_output=True, timeout=GIT_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0 or proc.stderr:
+            return None
+        branch = proc.stdout.decode("utf-8", "replace").strip() or "DETACHED"
+        if len(branch) > MAX_BRANCH_LEN:
+            head = (MAX_BRANCH_LEN - 1) // 2
+            tail = MAX_BRANCH_LEN - head - 1
+            branch = branch[:head] + ELLIPSIS + branch[-tail:]
+        return branch
+    return _cached("git", cwd, compute)
+
+
+def _is_running_pager(window: Window) -> bool:
     try:
-        return Path(active_window.child.argv[0]).name == "nvim-pager.py"
-    except:
+        return Path(window.child.argv[0]).name == "nvim-pager.py"
+    except Exception:
         return False
 
 
-def _get_system_info(active_window: Window) -> Dict[str, Any]:
-    # Local info (and fallback for errors on remote info)
-    user = getpass.getuser()
-    host = socket.gethostname()
-    is_ssh = False
-
-    ssh_cmdline = []
-    # The propery "child_is_remote" is True when the command being executed is a
-    # standard "ssh" command, without using the SSH kitten
-    if active_window.child_is_remote:
-        procs = sorted(active_window.child.foreground_processes, key=lambda p: p["pid"])
-        for p in procs:
-            if p["cmdline"][0] == "ssh":
-                ssh_cmdline = p["cmdline"]
-    # The command line is not an empty list in case we're running the ssh kitten
-    else:
-        ssh_cmdline = active_window.ssh_kitten_cmdline()
-
-    if ssh_cmdline != []:
-        is_ssh = True
-        # print(ssh_cmdline)
-        # Remove "-tt" argument from SSH cmdline, if present, because the function
-        # get_connection_data() doesn't handle that properly
-        ssh_cmdline = filter(lambda item: item != "-tt", ssh_cmdline)
-        conn_data = get_connection_data(ssh_cmdline)
-        if conn_data:
-            conn_data_hostname = conn_data.hostname
-            user_and_host = conn_data_hostname.split("@")
-            # When only a host is specified on the command line, we try to lookup the
-            # corresponding user in the SSH config file
-
-            # MODIFICATION: if only host is specified, use current user in case ssh file not found
-            if len(user_and_host) == 1:
-                host = user_and_host[0]
-                user = None
-                try:
-                    from paramiko import SSHConfig
-                    config_fpath = str(Path(SSH_CONFIG_FILE).expanduser())
-                    host_config = SSHConfig.from_path(config_fpath).lookup(host)
-                    if "user" in host_config:
-                        user = host_config["user"]
-                except Exception as e:
-                    # print("Could not retrieve SSH config file: ", e, "\nUsing current user instead.")
-                    pass
-                user = user or getpass.getuser()
-            # When the command line specifies both host and user, we just use these
-            elif len(user_and_host) == 2:
-                user, host = user_and_host
-            else:
-                print("Could not parse user and host name")
-        else:
-            print("Could not retrieve SSH connection data")
-
-    return {"user": user, "host": host, "is_ssh": is_ssh}
+def _status_segments(window: Window) -> List[Segment]:
+    user, host, is_ssh = _user_and_host(window)
+    segments = []
+    if _is_running_pager(window):
+        segments.append(Segment(PAGER_ICON, accented=True))
+    if not is_ssh:  # git info only works for local windows
+        branch = _git_branch(window.cwd_of_child or "")
+        if branch:
+            segments.append(Segment(BRANCH_ICON, branch))
+    segments.append(Segment(USER_ICON, user, accented=is_ssh))
+    segments.append(Segment(HOST_ICON, host, accented=is_ssh))
+    return segments
 
 
-def _get_git_info(active_window: Window, is_ssh: bool) -> Dict[str, Any]:
-    # Git info currently only works in non-remote windows
-    if is_ssh:
-        return {"is_git_repo": False, "branch": ""}
+def _draw_segment(screen: Screen, seg: Segment, pal: Palette) -> None:
+    style = pal.accented if seg.accented else (pal.filled if STATUS_FILLED else pal.normal)
+    icon_bg = style.icon_bg if STATUS_FILLED or seg.accented else style.bg
 
-    cwd = active_window.cwd_of_child
-    now = time.monotonic()
-    cached = _git_cache.get(cwd)
-    if cached and now - cached[0] < GIT_CACHE_TTL:
-        return cached[1]
-
-    proc = subprocess.run(
-        ["git", "branch", "--show-current"], capture_output=True, cwd=cwd
-    )
-
-    # If the command fails we're probably not in a Git repo (note that often the command
-    # does not error out, so checking the stderr protects against false negatives)
-    if proc.returncode != 0 or len(proc.stderr) > 0:
-        result = {"is_git_repo": False, "branch": ""}
-        _git_cache[cwd] = (now, result)
-        return result
-
-    branch = str(proc.stdout, "utf-8").strip() or "DETACHED"
-    if len(branch) > MAX_BRANCH_LEN:
-        start_len = (MAX_BRANCH_LEN - 1) // 2
-        end_len = MAX_BRANCH_LEN - start_len - 1
-        branch = branch[:start_len] + ELLIPSIS + branch[-end_len:]
-
-    result = {"is_git_repo": True, "branch": branch}
-    _git_cache[cwd] = (now, result)
-    return result
+    _draw(screen, LEFT_SEP, icon_bg, pal.bar_bg)
+    _draw(screen, seg.icon + (PADDING if seg.text else ""), style.fg, icon_bg)
+    if seg.text:
+        if STATUS_FILLED:
+            _draw(screen, PADDING, style.fg, style.bg)
+        _draw(screen, seg.text, style.fg, style.bg)
+    # without text the shape closes with the icon color
+    _draw(screen, RIGHT_SEP, style.bg if seg.text else icon_bg, pal.bar_bg)
 
 
-def draw_tab(
-    draw_data: DrawData,
-    screen: Screen,
-    tab: TabBarData,
-    before: int,
-    max_tab_length: int,
-    index: int,
-    is_last: bool,
-    extra_data: ExtraData,
-) -> int:
-    """Draw tab.
+def _status_start_x(screen: Screen, tabs_end: int, width: int) -> int:
+    if get_options().tab_bar_align == "center":
+        # kitty shifts the whole bar to center it after drawing, compensate for that
+        return math.ceil(screen.columns / 2 + tabs_end / 2) - width
+    return screen.columns - width
 
-    Args:
-        draw_data (DrawData): Tab context.
-        screen (Screen): Screen objects.
-        tab (TabBarData): Tab bar context.
-        before (int): Current cursor position, before drawing tab.
-        max_tab_length (int): User-specified maximum length of tab.
-        index (int): Tab index.
-        is_last (bool): Whether this is the last tab to draw.
-        extra_data (ExtraData): Additional context.
 
-    Returns:
-        int: Cursor positions after drawing current tab.
-    """
+def _draw_status(screen: Screen, tabs_end: int, pal: Palette) -> None:
+    window = get_boss().active_window
+    if not isinstance(window, Window):
+        return
 
-    opts = get_options()
-    colors = {}
+    segments = _status_segments(window)
 
-    # Base foreground and background colors
-    colors["fg"] = as_rgb(color_as_int(draw_data.inactive_fg))
-    colors["bg"] = as_rgb(color_as_int(draw_data.default_bg))
+    def total_width(segs: List[Segment]) -> int:
+        return sum(s.width() for s in segs) + len(PADDING) * (len(segs) - 1)
 
-    # Foreground, background and icon background colors for filled tabs
-    colors["filled_fg"] = as_rgb(color_as_int(draw_data.active_fg))
-    colors["filled_bg"] = as_rgb(color_as_int(draw_data.active_bg))
-    colors["filled_icon_bg"] = as_rgb(color_as_int(FILLED_ICON_BG_COLOR))
+    # Drop leftmost segments until the status fits without overlapping the tabs
+    while segments and _status_start_x(screen, tabs_end, total_width(segments)) <= tabs_end:
+        segments.pop(0)
+    if not segments:
+        return
 
-    # Foreground, background and icon background colors for accented tabs
-    colors["accented_fg"] = as_rgb(color_as_int(draw_data.active_fg))
-    colors["accented_bg"] = as_rgb(color_as_int(ACCENTED_BG_COLOR))
-    colors["accented_icon_bg"] = as_rgb(color_as_int(ACCENTED_ICON_BG_COLOR))
+    screen.cursor.x = _status_start_x(screen, tabs_end, total_width(segments))
+    for i, seg in enumerate(segments):
+        if i:
+            _draw(screen, PADDING, pal.normal.fg, pal.bar_bg)
+        _draw_segment(screen, seg, pal)
 
-    # Inter-tab separator color
-    colors["soft_sep_fg"] = as_rgb(color_as_int(SOFT_SEP_COLOR))
 
-    soft_sep = None
-    if DRAW_SOFT_SEP:
-        if extra_data.next_tab:
-            both_inactive = not tab.is_active and not extra_data.next_tab.is_active
-            soft_sep = SOFT_SEP if both_inactive else PADDING
+# ------------------------------------------------------------------------------------
+# kitty entry point
+# ------------------------------------------------------------------------------------
 
-    # Draw main tabs
-    end = _draw_element(
-        draw_data,
-        screen,
-        tab,
-        before,
-        max_tab_length,
-        index,
-        colors,
-        filled=tab.is_active,
-        padded=PADDED_TABS,
-        soft_sep=soft_sep,
-    )
+def draw_tab(draw_data: DrawData, screen: Screen, tab: TabBarData, before: int,
+             max_tab_length: int, index: int, is_last: bool, extra_data: ExtraData) -> int:
+    """Called by kitty for every tab. Returns the cursor x after the tab."""
+    pal = Palette.from_draw_data(draw_data)
+    end = _draw_tab_shape(draw_data, screen, tab, before, max_tab_length, index, pal,
+                          _soft_sep_after(tab, extra_data))
 
-    # Draw right-hand side status
-    if is_last:
-        boss: Boss = get_boss()
-        active_window = boss.active_window
-        assert isinstance(active_window, Window)
-
-        is_running_pager = _is_running_pager(active_window)
-        sys_info = _get_system_info(active_window)
-        user, host, is_ssh = sys_info["user"], sys_info["host"], sys_info["is_ssh"]
-        git_info = _get_git_info(active_window, is_ssh)
-        is_git_repo, branch = git_info["is_git_repo"], git_info["branch"]
-
-        elements = list()
-        if is_running_pager:
-            elements.append({"title": "", "icon": PAGER_ICON, "accented": True})
-        if is_git_repo:
-            elements.append({"title": branch, "icon": BRANCH_ICON, "accented": False})
-        elements.append({"title": user, "icon": USER_ICON, "accented": is_ssh})
-        elements.append({"title": host, "icon": HOST_ICON, "accented": is_ssh})
-
-        # Move cursor horizontally so that right-hand side status is right-aligned
-        rhs_status_len = _calc_elements_len(elements)
-        if opts.tab_bar_align == "center":
-            screen.cursor.x = math.ceil(screen.columns / 2 + end / 2) - rhs_status_len
-        else:  # opts.tab_bar_align == "left"
-            screen.cursor.x = screen.columns - rhs_status_len
-
-        for element in elements:
-            _draw_element(
-                element["title"],
-                screen,
-                tab,
-                before,
-                100,
-                index,
-                colors,
-                filled=RHS_STATUS_FILLED,
-                padded=False,
-                accented=element["accented"],
-                icon=element["icon"],
-                soft_sep=PADDING if element is not elements[-1] else None,
-            )
-
+    if is_last and SHOW_STATUS:
+        try:
+            _draw_status(screen, end, pal)
+        except Exception as e:  # never break the tab bar because of the status
+            print(f"tab_bar status error: {e}")
     return end

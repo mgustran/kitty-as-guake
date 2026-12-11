@@ -61,6 +61,7 @@ A small wrapper around **[Kitty terminal](https://sw.kovidgoyal.net/kitty/)** fo
 - Runtime files (kitty socket and control fifo) live in `$XDG_RUNTIME_DIR/kitty-guake/`.
 
 > Upgrading from 0.1.x: remove the line `listen_on unix:/tmp/mykitty` from your `~/.config/kitty-guake/kitty.conf`, and add `height_percent` / `width_percent` to `kitty-guake.conf` if you want them (defaults are used otherwise).
+> The tab bar script is only copied when missing: to get the new one (left aligned tabs), delete `~/.config/kitty/tab_bar.py` and set `tab_bar_align left` in `~/.config/kitty-guake/kitty.conf`.
 
 #### Remote control
 - kgcli comes in two "flavours": **pyinstaller binary** and **bash script**: `./kgcli` or `./kgcli.sh` 
