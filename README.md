@@ -74,6 +74,11 @@ A small wrapper around **[Kitty terminal](https://sw.kovidgoyal.net/kitty/)** fo
   - `-- <args...>` passes the arguments verbatim, use it when they contain quotes or spaces: `./kgcli --show -- launch --type=tab --title "my tab"`
   - **NOTE**: the command is a kitten command, not bash or anything else. Kitten reference: https://sw.kovidgoyal.net/kitty/remote-control/#remote-control-via-a-socket
 
+#### Tab bar themes
+- `templates/tab_bar.py` (default): rounded tabs at the bottom, status on the right.
+- `templates/tab_bar_green.py`: dark green, made for `tab_bar_edge top`. Tabs hang from the top edge, a badge shows the layout, tabs show pane count / bell / activity, and the right side shows cwd, git branch (dirty mark), ssh host and a clock.
+  - Install: `cp templates/tab_bar_green.py ~/.config/kitty/tab_bar.py` and apply the kitty.conf lines listed at the top of the file.
+
 ### Why?
 - I am a guake long-time user and wanted to migrate to kitty without losing the features that I like in guake
 - Wanted to have an uncomplicated to configure but fancy terminal across all my computers
