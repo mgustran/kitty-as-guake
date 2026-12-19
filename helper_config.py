@@ -34,7 +34,7 @@ class KgConfig:
             self._copy_template("kitty.conf", self.KITTY_BASE_CONF)
 
         if not self.KITTY_TAB_SCRIPT.exists():
-            self._copy_template("tab_bar.py", self.KITTY_TAB_SCRIPT)
+            self._copy_template("tab_bar_green.py", self.KITTY_TAB_SCRIPT)
 
         self.config = self._read_conf_to_dict(self.MAIN_CONF)
         self.generate_kitty_conf()
